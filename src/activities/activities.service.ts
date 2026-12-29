@@ -11,6 +11,7 @@ import FitParser from 'fit-file-parser';
 import { XMLParser } from 'fast-xml-parser';
 import { PrismaService } from '../prisma/prisma.service';
 import { UsersService } from '../users/users.service';
+import { FatigueQueueService } from '../fatigue/fatigue-queue.service';
 import {
   ActivitySource,
   LapIntensity,
@@ -45,6 +46,7 @@ export class ActivitiesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly usersService: UsersService,
+    private readonly fatigueQueue: FatigueQueueService,
   ) {}
 
   async upload(
@@ -132,6 +134,9 @@ export class ActivitiesService {
     this.logger.log(
       `Activité créée : id=${activity.id}, ${activity.laps.length} lap(s), ${trackPoints.length} point(s) GPS, ${activity.totalDistanceM}m, ${activity.totalDurationSec}s (athlète=${athlete.id})`,
     );
+
+    // Après les points de trace : la charge de la séance en dépend.
+    await this.fatigueQueue.enqueue(athlete.id, [activity.id]);
 
     return { ...toActivityDto(activity), trackPointsCount: trackPoints.length };
   }
@@ -237,6 +242,28 @@ export class ActivitiesService {
     );
 
     return analyzeAerobicResponse(samples, { intervalSession });
+  }
+
+  /**
+   * État de fatigue à l'issue de la séance, écrit par le worker Python.
+   *
+   * `analyzed: false` n'est pas une erreur : le job est en cours, a échoué, ou
+   * l'activité a été importée avant la mise en place de l'analyse.
+   */
+  async getFatigue(userId: string, role: Role, id: string) {
+    const activity = await this.prisma.activity.findUnique({
+      where: { id },
+      select: { athleteId: true, fatigueAssessment: true },
+    });
+    if (!activity) {
+      throw new NotFoundException('Activité introuvable');
+    }
+
+    await this.assertActivityAccess(userId, role, activity);
+
+    return activity.fatigueAssessment
+      ? { analyzed: true as const, ...activity.fatigueAssessment }
+      : { analyzed: false as const, activityId: id };
   }
 
   async getHeartRateZones(userId: string, role: Role, query: HrZonesQueryDto) {

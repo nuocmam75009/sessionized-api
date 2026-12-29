@@ -30,6 +30,12 @@ function round1(value: number): number {
   return Math.round(value * 10) / 10;
 }
 
+export interface ComputedSeries {
+  series: TrainingLoadPoint[];
+  sourceCounts: Record<TrainingLoadSource, number>;
+  activityCount: number;
+}
+
 @Injectable()
 export class TrainingLoadService {
   private readonly logger = new Logger(TrainingLoadService.name);
@@ -59,6 +65,59 @@ export class TrainingLoadService {
       throw new BadRequestException('`from` doit précéder `to`');
     }
 
+    const computed = await this.computeSeries(athlete, to);
+    if (!computed) {
+      return this.emptySeries(from, to);
+    }
+    const { series, sourceCounts, activityCount } = computed;
+    await this.cacheSeries(athlete.id, series);
+
+    const fromDay = from.toISOString().slice(0, 10);
+    const points = series
+      .filter((point) => point.date >= fromDay)
+      .map((point) => ({
+        date: point.date,
+        load: round1(point.load),
+        ctl: round1(point.ctl),
+        atl: round1(point.atl),
+        tsb: round1(point.tsb),
+        settled: point.settled,
+      }));
+
+    const last = series[series.length - 1];
+
+    return {
+      from: from.toISOString(),
+      to: to.toISOString(),
+      points,
+      current: {
+        date: last.date,
+        ctl: round1(last.ctl),
+        atl: round1(last.atl),
+        tsb: round1(last.tsb),
+        settled: last.settled,
+      },
+      // Charge cumulée des sept derniers jours de la série, et variation de
+      // CTL sur la même durée : c'est le « ramp rate », la vitesse à laquelle
+      // l'athlète monte en charge.
+      weeklyLoad: round1(sumLastDays(series, 7)),
+      rampRate: round1(last.ctl - (series[series.length - 8]?.ctl ?? 0)),
+      // De quoi la charge est faite : une série majoritairement estimée sur la
+      // durée seule ne se lit pas comme une série mesurée à la FC.
+      sourceCounts,
+      activityCount,
+    };
+  }
+
+  /**
+   * Série complète, de la première activité connue jusqu'à `to`, sans arrondi
+   * ni contrôle d'accès : l'appelant doit déjà avoir vérifié les droits.
+   * Renvoie null pour un athlète sans activité.
+   */
+  async computeSeries(
+    athlete: { id: string; heartRateZonesBpm: number[] },
+    to: Date,
+  ): Promise<ComputedSeries | null> {
     const activities = await this.prisma.activity.findMany({
       where: { athleteId: athlete.id, startedAt: { lte: to } },
       select: {
@@ -70,9 +129,7 @@ export class TrainingLoadService {
       orderBy: { startedAt: 'asc' },
     });
 
-    if (activities.length === 0) {
-      return this.emptySeries(from, to);
-    }
+    if (activities.length === 0) return null;
 
     // Dernière valeur de heartRateZonesBpm = borne haute inexploitable (zone
     // ouverte Strava), cf. AthleteProfile : elle ne sert qu'à compter les
@@ -113,43 +170,8 @@ export class TrainingLoadService {
       activities[0].startedAt,
       to,
     );
-    await this.cacheSeries(athlete.id, series);
 
-    const fromDay = from.toISOString().slice(0, 10);
-    const points = series
-      .filter((point) => point.date >= fromDay)
-      .map((point) => ({
-        date: point.date,
-        load: round1(point.load),
-        ctl: round1(point.ctl),
-        atl: round1(point.atl),
-        tsb: round1(point.tsb),
-        settled: point.settled,
-      }));
-
-    const last = series[series.length - 1];
-
-    return {
-      from: from.toISOString(),
-      to: to.toISOString(),
-      points,
-      current: {
-        date: last.date,
-        ctl: round1(last.ctl),
-        atl: round1(last.atl),
-        tsb: round1(last.tsb),
-        settled: last.settled,
-      },
-      // Charge cumulée des sept derniers jours de la série, et variation de
-      // CTL sur la même durée : c'est le « ramp rate », la vitesse à laquelle
-      // l'athlète monte en charge.
-      weeklyLoad: round1(sumLastDays(series, 7)),
-      rampRate: round1(last.ctl - (series[series.length - 8]?.ctl ?? 0)),
-      // De quoi la charge est faite : une série majoritairement estimée sur la
-      // durée seule ne se lit pas comme une série mesurée à la FC.
-      sourceCounts,
-      activityCount: activities.length,
-    };
+    return { series, sourceCounts, activityCount: activities.length };
   }
 
   private emptySeries(from: Date, to: Date) {

@@ -2,10 +2,12 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 import { ActivitiesService } from './activities.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { UsersService } from '../users/users.service';
+import { FatigueQueueService } from '../fatigue/fatigue-queue.service';
 import {
   ActivitySource,
   LapIntensity,
   LapIntensitySource,
+  Role,
 } from '../../generated/prisma/enums';
 
 type InsertedRow = Record<string, unknown>;
@@ -100,15 +102,18 @@ function buildHarness(
       deleteMany: jest.fn().mockReturnValue('lap-delete-op'),
       createMany: jest.fn().mockReturnValue('lap-create-op'),
     },
+    athleteProfile: { findUnique: jest.fn() },
     $transaction: jest.fn().mockResolvedValue([]),
   };
   const usersService = {
     getAthleteProfile: jest.fn().mockResolvedValue({ id: 'ath-1' }),
+    getCoachProfile: jest.fn(),
   };
 
   const service = new ActivitiesService(
     prisma as unknown as PrismaService,
     usersService as unknown as UsersService,
+    { enqueue: jest.fn() } as unknown as FatigueQueueService,
   );
   Object.defineProperty(service, 'fitParser', {
     value: {
@@ -116,7 +121,7 @@ function buildHarness(
     },
   });
 
-  return { service, prisma };
+  return { service, prisma, usersService };
 }
 
 describe('ActivitiesService.attachFitFile', () => {
@@ -261,5 +266,66 @@ describe('ActivitiesService.attachFitFile', () => {
     await expect(
       service.attachFitFile('user-1', 'act-1', undefined),
     ).rejects.toBeInstanceOf(BadRequestException);
+  });
+});
+
+describe('ActivitiesService.getFatigue', () => {
+  const fatigueAssessment = {
+    activityId: 'act-1',
+    status: 'WARNING',
+    reasons: ['LOAD_SPIKE'],
+  };
+
+  it('renvoie l’analyse écrite par le worker', async () => {
+    const { service } = buildHarness({ fatigueAssessment });
+
+    await expect(
+      service.getFatigue('user-1', Role.ATHLETE, 'act-1'),
+    ).resolves.toEqual({ analyzed: true, ...fatigueAssessment });
+  });
+
+  it('signale une séance pas encore analysée sans lever d’erreur', async () => {
+    const { service } = buildHarness({ fatigueAssessment: null });
+
+    await expect(
+      service.getFatigue('user-1', Role.ATHLETE, 'act-1'),
+    ).resolves.toEqual({ analyzed: false, activityId: 'act-1' });
+  });
+
+  it('refuse l’activité d’un autre athlète', async () => {
+    const { service } = buildHarness({
+      athleteId: 'ath-2',
+      fatigueAssessment,
+    });
+
+    await expect(
+      service.getFatigue('user-1', Role.ATHLETE, 'act-1'),
+    ).rejects.toThrow('Cette activité ne vous appartient pas');
+  });
+
+  it('réserve l’accès coach au coach de l’athlète', async () => {
+    const { service, prisma, usersService } = buildHarness({
+      fatigueAssessment,
+    });
+    usersService.getCoachProfile.mockResolvedValue({ id: 'coach-1' });
+
+    prisma.athleteProfile.findUnique.mockResolvedValue({ coachId: 'coach-1' });
+    await expect(
+      service.getFatigue('user-coach', Role.COACH, 'act-1'),
+    ).resolves.toMatchObject({ analyzed: true });
+
+    prisma.athleteProfile.findUnique.mockResolvedValue({ coachId: 'coach-2' });
+    await expect(
+      service.getFatigue('user-coach', Role.COACH, 'act-1'),
+    ).rejects.toThrow('Cette activité ne vous appartient pas');
+  });
+
+  it('renvoie une 404 pour une activité inconnue', async () => {
+    const { service, prisma } = buildHarness();
+    prisma.activity.findUnique.mockResolvedValue(null);
+
+    await expect(
+      service.getFatigue('user-1', Role.ATHLETE, 'inconnue'),
+    ).rejects.toThrow('Activité introuvable');
   });
 });

@@ -23,6 +23,7 @@ Sessionized met en relation des coachs et des athlètes autour de l'analyse de s
 | Paiement | Stripe Connect |
 | Temps réel | WebSockets (NestJS Gateway) |
 | Tâches planifiées | NestJS Scheduler (cron) |
+| Tâches asynchrones | BullMQ (Redis) + worker Python |
 
 ---
 
@@ -39,7 +40,9 @@ sessionized-api/
 │   ├── warnings/          # Warning Engine — 4 familles de règles
 │   ├── notifications/     # WebSocket Gateway — push temps réel
 │   ├── stripe/            # Stripe Connect — abonnements et commission
+│   ├── fatigue/           # Dépôt des analyses de fatigue dans Redis
 │   └── prisma/            # Schema, migrations, PrismaService
+├── fatigue-worker/        # Worker Python : détection de fatigue
 ├── prisma/
 │   └── schema.prisma
 ├── scripts/
@@ -61,6 +64,7 @@ User (ATHLETE | COACH)
 Activity (source : FIT | COROS)
   ├── Lap[]                → données lap par lap (allure, FC, cadence, puissance)
   ├── Warning[]            → alertes générées automatiquement
+  ├── FatigueAssessment?   → état de fatigue après la séance (worker Python)
   └── PlannedSession?      → séance prescrite associée (optionnel)
 
 TrainingLoad
@@ -81,6 +85,42 @@ C'est le cœur métier de l'application. Déclenché automatiquement après chaq
 | **Récupération** | Moins de 18h entre deux séances intensives | Risque de blessure → délai insuffisant |
 
 Chaque warning a une sévérité (`INFO`, `WARNING`, `CRITICAL`) et une suggestion concrète. Les warnings `CRITICAL` déclenchent une notification WebSocket en temps réel vers l'app coach.
+
+---
+
+## Détection de fatigue
+
+Asynchrone, après chaque import (upload `.fit` ou Strava) :
+
+```
+import → NestJS ──job──> Redis (file « fatigue ») ──> worker Python ──> Postgres (FatigueAssessment)
+```
+
+NestJS place dans le job la charge des sept derniers jours ; le worker applique les règles et écrit une ligne par activité. Un job en échec est retenté (5 tentatives au total).
+
+| Raison | Condition |
+|---|---|
+| `LOW_FRESHNESS` | CTL − ATL < −25, séance comprise |
+| `LOAD_SPIKE` | ATL > 130 % de la CTL |
+| `HIGH_MONOTONY` | Monotonie de Foster (moyenne / écart-type sur 7 jours) > 2 |
+
+Aucune raison : `OK` ; une : `WARNING` ; deux ou plus : `CRITICAL`. Moins de 42 jours d'historique : `INSUFFICIENT_DATA`. Ces seuils sont des conventions, pas un avis médical.
+
+`GET /activities/:id/fatigue` renvoie le résultat (athlète propriétaire ou son coach), ou `{ analyzed: false }` tant qu'il n'existe pas.
+
+Lancer en local (PowerShell), avec `REDIS_URL="redis://localhost:6379"` dans `.env` :
+
+```powershell
+docker run -d --name sessionized-redis -p 6379:6379 redis:7-alpine
+cd fatigue-worker
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python -m pytest          # tests des règles
+python -m app.worker      # lit le .env de l'API
+```
+
+Le worker attend une `DATABASE_URL` en `postgresql://` : l'URL `prisma+postgres://` de `prisma dev` n'est pas prise en charge.
 
 ---
 
@@ -155,6 +195,7 @@ Copie `.env.example` en `.env` et remplis les valeurs (le détail de chacune est
 | `CORS_ORIGINS` | Prod : oui (dev : frontends locaux) | URLs des frontends autorisés, séparées par des virgules |
 | `SWAGGER_ENABLED` | Non (défaut : `true` en dev, `false` en prod) | Force l'affichage de `/docs` |
 | `TRUST_PROXY` | Non (défaut : `1` en prod, `0` en dev) | Nombre de reverse proxies devant l'API (IP réelle du client pour le rate limiting) |
+| `REDIS_URL` | Non | File des analyses de fatigue (`redis://` ou `rediss://`). Vide : aucune analyse, le reste de l'API fonctionne |
 | `STRAVA_CLIENT_ID` / `STRAVA_CLIENT_SECRET` / `STRAVA_REDIRECT_URI` | Non | Uniquement pour tester les routes `/strava/*` — créer une app sur https://www.strava.com/settings/api |
 | `STRAVA_TOKEN_ENCRYPTION_KEY` | Oui si Strava est utilisé | Clé AES-256 (32 octets en base64) qui chiffre les tokens Strava en base — `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. **Même clé pour tous ceux qui partagent une base** : sinon les tokens des autres ne se déchiffrent plus |
 | `ATHLETE_APP_URL` | Non (défaut `http://localhost:3000`) | URL de redirection après le callback OAuth Strava |
@@ -215,6 +256,8 @@ L'API a besoin d'un process Node persistant (WebSocket du chat) : Render, Railwa
 | Migrations (avant chaque démarrage) | `npm run migrate:deploy` |
 | Démarrage | `npm run start:prod` |
 | Health check | `GET /` |
+
+Le worker de fatigue se déploie comme un second service sans port HTTP (racine `fatigue-worker/`, build `pip install -r requirements.txt`, démarrage `python -m app.worker`), avec les mêmes `DATABASE_URL` et `REDIS_URL` que l'API. Redis doit être en `maxmemory-policy noeviction`, sinon des jobs peuvent disparaître.
 
 - `--include=dev` est nécessaire : avec `NODE_ENV=production`, npm n'installe pas les devDependencies, dont `@nestjs/cli` qui sert au build.
 - Utiliser une base (ou branche) Neon **dédiée** à la prod, avec `DATABASE_URL` (poolée) et `DATABASE_URL_UNPOOLED` (directe, pour les migrations).

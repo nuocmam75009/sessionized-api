@@ -167,6 +167,30 @@ export class ActivitiesController {
   }
 
   @ApiOperation({
+    summary: 'État de fatigue de l’athlète à l’issue de la séance',
+    description:
+      "Calculé en tâche de fond après l'import : `{ analyzed: false }` tant qu'aucun résultat n'existe — ce n'est pas une erreur, et une activité importée avant la mise en place de l'analyse y restera. `status` vaut INSUFFICIENT_DATA en dessous de 42 jours d'historique. Valeurs estimées, à ne pas présenter comme une mesure.",
+  })
+  @ApiOkResponse({
+    schema: {
+      example: {
+        analyzed: true,
+        activityId: 'cmy95sgug001qg8rp4obbvthn',
+        status: 'WARNING',
+        reasons: ['LOAD_SPIKE'],
+        freshness: -18.2,
+        loadRatio: 1.41,
+        monotony: 1.1,
+        computedAt: '2026-12-29T20:28:51.563Z',
+      },
+    },
+  })
+  @Get(':id/fatigue')
+  getFatigue(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.activitiesService.getFatigue(user.sub, user.role, id);
+  }
+
+  @ApiOperation({
     summary:
       'Remplacer les laps d’une activité Strava par ceux de son .fit d’origine, qui porte les métriques de foulée absentes de l’API Strava (temps de contact au sol, oscillation verticale, longueur de foulée)',
     description:

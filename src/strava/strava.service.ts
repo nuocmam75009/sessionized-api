@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { UsersService } from '../users/users.service';
 import { ActivitiesService } from '../activities/activities.service';
+import { FatigueQueueService } from '../fatigue/fatigue-queue.service';
 import { ActivityLabel, ActivitySource } from '../../generated/prisma/enums';
 import type { ImportStravaActivityDto } from './dto/import-strava-activity.dto';
 import { StravaTokenCipher } from './strava-token-cipher';
@@ -102,6 +103,7 @@ export class StravaService {
     private readonly prisma: PrismaService,
     private readonly usersService: UsersService,
     private readonly activitiesService: ActivitiesService,
+    private readonly fatigueQueue: FatigueQueueService,
     private readonly configService: ConfigService,
     private readonly jwtService: JwtService,
     private readonly tokenCipher: StravaTokenCipher,
@@ -231,7 +233,13 @@ export class StravaService {
       throw new ForbiddenException('Profil athlète introuvable');
     }
 
-    return this.persistStravaActivity(athlete.id, stravaActivityId, dto);
+    const imported = await this.persistStravaActivity(
+      athlete.id,
+      stravaActivityId,
+      dto,
+    );
+    await this.fatigueQueue.enqueue(athlete.id, [imported.activityId]);
+    return imported;
   }
 
   // Synchronisation automatique : importe toute nouvelle activité Strava
@@ -269,7 +277,7 @@ export class StravaService {
       (a) => !importedIds.has(String(a.id)),
     );
 
-    let importedCount = 0;
+    const importedActivityIds: string[] = [];
     for (const activity of newActivities) {
       try {
         const workoutId =
@@ -277,10 +285,12 @@ export class StravaService {
             athlete.id,
             new Date(activity.start_date),
           );
-        await this.persistStravaActivity(athlete.id, String(activity.id), {
-          workoutId,
-        });
-        importedCount++;
+        const { activityId } = await this.persistStravaActivity(
+          athlete.id,
+          String(activity.id),
+          { workoutId },
+        );
+        importedActivityIds.push(activityId);
       } catch (err) {
         this.logger.warn(
           `Sync Strava : échec import activité ${activity.id} (athlète=${athlete.id}) : ${String(err)}`,
@@ -288,6 +298,12 @@ export class StravaService {
       }
     }
 
+    // Une fois tout importé, et non au fil de la boucle : Strava renvoie les
+    // activités de la plus récente à la plus ancienne, la première serait donc
+    // évaluée sans les séances qui la précèdent.
+    await this.fatigueQueue.enqueue(athlete.id, importedActivityIds);
+
+    const importedCount = importedActivityIds.length;
     this.logger.log(
       `Sync Strava terminé : ${importedCount} nouvelle(s) activité(s) importée(s) (athlète=${athlete.id})`,
     );
