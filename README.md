@@ -25,9 +25,7 @@ Sessionized met en relation des coachs et des athlètes autour de l'analyse de s
 | Authentification | JWT maison (Passport.js + bcrypt) |
 | Upload fichiers | Multer |
 | Parser FIT | fit-file-parser |
-| Paiement | Stripe Connect |
-| Temps réel | WebSockets (NestJS Gateway) |
-| Tâches planifiées | NestJS Scheduler (cron) |
+| Intégration externe | API Strava (OAuth 2.0) |
 | Tâches asynchrones | BullMQ (Redis) + worker Python |
 
 ---
@@ -37,16 +35,20 @@ Sessionized met en relation des coachs et des athlètes autour de l'analyse de s
 ```
 sessionized-api/
 ├── src/
-│   ├── auth/              # JWT, stratégies Passport, guards, décorateurs
-│   ├── users/             # Gestion des utilisateurs (ATHLETE / COACH)
-│   ├── activities/        # Upload FIT, parsing, persistance
-│   ├── plans/             # Séances planifiées et laps cibles
-│   ├── analysis/          # Calcul CTL / ATL / TSB (formule Banister)
-│   ├── warnings/          # Warning Engine — 4 familles de règles
-│   ├── notifications/     # WebSocket Gateway — push temps réel
-│   ├── stripe/            # Stripe Connect — abonnements et commission
+│   ├── auth/              # Inscription, connexion, JWT, guards, politique de mots de passe
+│   ├── users/             # Comptes ATHLETE / COACH, profils, relation coach-athlète, données personnelles (RGPD)
+│   ├── activities/        # Upload .fit/.gpx, parsing, déduplication, analyse (zones FC, réponse aérobie)
+│   ├── plans/             # Plans d'entraînement
+│   ├── workouts/          # Séances prescrites et leurs laps cibles
+│   ├── race-days/         # Jours de course d'un plan
+│   ├── training-load/     # Charge d'entraînement CTL / ATL / TSB
 │   ├── fatigue/           # Dépôt des analyses de fatigue dans Redis
-│   └── prisma/            # Schema, migrations, PrismaService
+│   ├── strava/            # OAuth Strava, import et synchronisation des activités
+│   ├── health/            # GET /health (base et Redis)
+│   ├── redis/             # Client Redis partagé
+│   ├── prisma/            # PrismaService, garde-fou des migrations
+│   ├── config/            # Validation des variables d'environnement
+│   └── common/            # Intercepteur de logs, transformations
 ├── fatigue-worker/        # Worker Python : détection de fatigue
 ├── prisma/
 │   ├── schema.prisma
@@ -62,19 +64,18 @@ sessionized-api/
 
 ```
 User (ATHLETE | COACH)
-  ├── AthleteProfile       → coaché par un CoachProfile
-  ├── CoachProfile         → gère N AthleteProfiles
-  ├── CorosToken           → token API Coros (si accès accordé)
-  └── Subscription         → abonnement Stripe actif
-
-Activity (source : FIT | COROS)
-  ├── Lap[]                → données lap par lap (allure, FC, cadence, puissance)
-  ├── Warning[]            → alertes générées automatiquement
-  ├── FatigueAssessment?   → état de fatigue après la séance (worker Python)
-  └── PlannedSession?      → séance prescrite associée (optionnel)
-
-TrainingLoad
-  └── CTL / ATL / TSB      → calculé quotidiennement par cron
+  ├── AthleteProfile       → coaché par un CoachProfile, zones FC et d'allure
+  │     ├── StravaToken    → jetons OAuth Strava, chiffrés
+  │     ├── Activity[]     → séances réalisées (source : FIT | STRAVA | COROS)
+  │     │     ├── Lap[]         → données lap par lap (allure, FC, cadence, puissance, intensité, départ sur la trace)
+  │     │     ├── TrackPoint[]  → échantillons seconde par seconde (FC, allure, position)
+  │     │     ├── RoutePoint[]  → trace GPS issue du .gpx
+  │     │     └── FatigueAssessment? → état de fatigue après la séance (worker Python)
+  │     ├── Plan[]         → plans du coach
+  │     │     ├── Workout[]  → séances prescrites et leurs WorkoutLap[]
+  │     │     └── RaceDay[]  → jours de course
+  │     └── TrainingLoad[] → points CTL / ATL / TSB
+  └── CoachProfile         → gère N AthleteProfiles, notes reçues (CoachRating)
 ```
 
 `Warning`, `Subscription` et `CorosToken` existent dans le schéma pour les évolutions décrites plus bas, mais aucun code ne les alimente encore.
@@ -110,10 +111,10 @@ Aucune raison : `OK` ; une : `WARNING` ; deux ou plus : `CRITICAL`. Moins de 42 
 
 `GET /activities/:id/fatigue` renvoie le résultat (athlète propriétaire ou son coach), ou `{ analyzed: false }` tant qu'il n'existe pas.
 
-Lancer en local (PowerShell), avec `REDIS_URL="redis://localhost:6379"` dans `.env` :
+Lancer en local (PowerShell) :
 
 ```powershell
-docker run -d --name sessionized-redis -p 6379:6379 redis:7-alpine
+docker compose up -d redis
 cd fatigue-worker
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -180,13 +181,12 @@ Copie `.env.example` en `.env` et remplis les valeurs (le détail de chacune est
 | `DATABASE_URL_UNPOOLED` | Non | Connexion **directe**, utilisée uniquement par `npm run migrate:*` (nécessaire avec Neon, inutile avec `prisma dev` en local) |
 | `JWT_SECRET` | Oui | Secret de signature des tokens JWT — génère-en un avec `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"` |
 | `JWT_EXPIRES_IN` | Non (défaut `7d`) | Durée de validité des tokens |
-| `REDIS_URL` | Oui | Redis qui compte les tentatives de connexion (5 par compte et par 15 min). En local : `redis://localhost:6379` avec `docker compose up -d redis` ; en prod : Redis managé, URL en `rediss://` (TLS). Si Redis tombe, l'API continue de fonctionner sans cette limitation |
+| `REDIS_URL` | Oui | Redis qui compte les tentatives de connexion (5 par compte et par 15 min) et porte la file des analyses de fatigue. En local : `redis://localhost:6379` avec `docker compose up -d redis` ; en prod : Redis managé, URL en `rediss://` (TLS). Si Redis tombe, l'API continue de fonctionner sans cette limitation |
 | `PORT` | Non (défaut `3000`) | Mets `3001` pour matcher les frontends (voir plus bas) |
 | `NODE_ENV` | Prod : `production` | Active les contrôles de config stricts, masque Swagger, fait confiance au proxy de l'hébergeur |
 | `CORS_ORIGINS` | Prod : oui (dev : frontends locaux) | URLs des frontends autorisés, séparées par des virgules |
 | `SWAGGER_ENABLED` | Non (défaut : `true` en dev, `false` en prod) | Force l'affichage de `/docs` |
 | `TRUST_PROXY` | Non (défaut : `1` en prod, `0` en dev) | Nombre de reverse proxies devant l'API (IP réelle du client pour le rate limiting) |
-| `REDIS_URL` | Non | File des analyses de fatigue (`redis://` ou `rediss://`). Vide : aucune analyse, le reste de l'API fonctionne |
 | `STRAVA_CLIENT_ID` / `STRAVA_CLIENT_SECRET` / `STRAVA_REDIRECT_URI` | Non | Uniquement pour tester les routes `/strava/*` — créer une app sur https://www.strava.com/settings/api |
 | `STRAVA_TOKEN_ENCRYPTION_KEY` | Oui si Strava est utilisé | Clé AES-256 (32 octets en base64) qui chiffre les tokens Strava en base — `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. **Même clé pour tous ceux qui partagent une base** : sinon les tokens des autres ne se déchiffrent plus |
 | `ATHLETE_APP_URL` | Non (défaut `http://localhost:3000`) | URL de redirection après le callback OAuth Strava |

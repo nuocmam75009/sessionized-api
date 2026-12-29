@@ -33,22 +33,15 @@ const REDIS_TIMEOUT_MS = 2000;
 @Injectable()
 export class FatigueQueueService implements OnModuleDestroy {
   private readonly logger = new Logger(FatigueQueueService.name);
-  private readonly queue: Queue<FatigueJob> | null;
+  private readonly queue: Queue<FatigueJob>;
 
   constructor(
     config: ConfigService,
     private readonly prisma: PrismaService,
     private readonly trainingLoad: TrainingLoadService,
   ) {
-    const url = config.get<string>('REDIS_URL')?.trim();
-    if (!url) {
-      this.logger.warn('REDIS_URL absent : analyses de fatigue désactivées');
-      this.queue = null;
-      return;
-    }
-
     this.queue = new Queue<FatigueJob>(FATIGUE_QUEUE, {
-      connection: { url },
+      connection: { url: config.getOrThrow<string>('REDIS_URL') },
       defaultJobOptions: {
         attempts: 5,
         backoff: { type: 'exponential', delay: 2000 },
@@ -70,7 +63,7 @@ export class FatigueQueueService implements OnModuleDestroy {
     athleteId: string,
     activityIds: readonly string[],
   ): Promise<void> {
-    if (!this.queue || activityIds.length === 0) return;
+    if (activityIds.length === 0) return;
 
     try {
       const jobs = await this.buildJobs(athleteId, activityIds);
@@ -86,7 +79,6 @@ export class FatigueQueueService implements OnModuleDestroy {
   }
 
   async onModuleDestroy() {
-    if (!this.queue) return;
     try {
       await withTimeout(this.queue.close(), REDIS_TIMEOUT_MS);
     } catch (error) {

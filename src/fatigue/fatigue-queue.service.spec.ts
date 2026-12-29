@@ -20,10 +20,7 @@ const SERIES = buildTrainingLoadSeries(
   new Date('2026-01-20T23:59:59.999Z'),
 );
 
-function buildHarness(
-  activities: Array<{ id: string; startedAt: Date }>,
-  redisUrl: string | undefined = 'redis://localhost:6379',
-) {
+function buildHarness(activities: Array<{ id: string; startedAt: Date }>) {
   const prisma = {
     athleteProfile: {
       findUniqueOrThrow: jest
@@ -36,7 +33,7 @@ function buildHarness(
     computeSeries: jest.fn().mockResolvedValue({ series: SERIES }),
   };
   const service = new FatigueQueueService(
-    { get: () => redisUrl } as unknown as ConfigService,
+    { getOrThrow: () => 'redis://localhost:6379' } as unknown as ConfigService,
     prisma as unknown as PrismaService,
     trainingLoad as unknown as TrainingLoadService,
   );
@@ -75,15 +72,6 @@ describe('FatigueQueueService', () => {
     expect(second.points[6].date).toBe('2026-01-15');
     // Une seule agrégation pour tout le lot.
     expect(trainingLoad.computeSeries).toHaveBeenCalledTimes(1);
-  });
-
-  it('ne fait rien sans REDIS_URL', async () => {
-    const { service, prisma } = buildHarness([], '');
-
-    await service.enqueue('ath-1', ['act-1']);
-
-    expect(Queue).not.toHaveBeenCalled();
-    expect(prisma.activity.findMany).not.toHaveBeenCalled();
   });
 
   it('ne fait pas échouer l’import quand Redis refuse le job', async () => {

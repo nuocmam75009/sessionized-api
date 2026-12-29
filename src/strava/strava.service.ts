@@ -318,8 +318,11 @@ export class StravaService {
         // prochain reprendra les activités manquantes.
         if (err instanceof StravaRateLimitedException) {
           this.logger.warn(
-            `Sync Strava interrompu par la limite de débit : ${importedCount}/${newActivities.length} nouvelle(s) activité(s) importée(s) (athlète=${athlete.id})`,
+            `Sync Strava interrompu par la limite de débit : ${importedActivityIds.length}/${newActivities.length} nouvelle(s) activité(s) importée(s) (athlète=${athlete.id})`,
           );
+          // Celles déjà importées ne repasseront pas par ici : on les fait
+          // analyser avant de s'arrêter.
+          await this.fatigueQueue.enqueue(athlete.id, importedActivityIds);
           throw err;
         }
         this.logger.warn(

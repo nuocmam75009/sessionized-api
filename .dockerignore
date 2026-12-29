@@ -15,5 +15,7 @@ coverage
 .windsurf
 npm-debug.log*
 *.fit
+# Worker Python : déployé à part, hors de l'image de l'API.
+fatigue-worker
 # Fiches de révision RNCP : locales, non versionnées.
 rncp
