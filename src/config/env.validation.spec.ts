@@ -26,6 +26,15 @@ describe('validateEnv', () => {
     expect(() => validateEnv({})).toThrow(/DATABASE_URL[\s\S]*JWT_SECRET/);
   });
 
+  it('refuse une REDIS_URL sans schéma redis', () => {
+    expect(() =>
+      validateEnv({ ...DEV_ENV, REDIS_URL: 'localhost:6379' }),
+    ).toThrow(/REDIS_URL/);
+    expect(() =>
+      validateEnv({ ...DEV_ENV, REDIS_URL: 'redis://localhost:6379' }),
+    ).not.toThrow();
+  });
+
   it('refuse un JWT_SECRET trop court en production', () => {
     expect(() => validateEnv({ ...PROD_ENV, JWT_SECRET: 'short' })).toThrow(
       /JWT_SECRET doit faire au moins 32 caractères/,

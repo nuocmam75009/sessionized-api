@@ -6,11 +6,13 @@ import { StravaTokenCipher } from './strava-token-cipher';
 import { StravaController } from './strava.controller';
 import { UsersModule } from '../users/users.module';
 import { ActivitiesModule } from '../activities/activities.module';
+import { FatigueModule } from '../fatigue/fatigue.module';
 
 @Module({
   imports: [
     UsersModule,
     ActivitiesModule,
+    FatigueModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],

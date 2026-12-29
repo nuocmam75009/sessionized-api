@@ -15,6 +15,7 @@ import { isUniqueViolation } from '../prisma/prisma-errors';
 import type { Prisma } from '../../generated/prisma/client';
 import { UsersService } from '../users/users.service';
 import { ActivitiesService } from '../activities/activities.service';
+import { FatigueQueueService } from '../fatigue/fatigue-queue.service';
 import { ActivityLabel, ActivitySource } from '../../generated/prisma/enums';
 import type { ImportStravaActivityDto } from './dto/import-strava-activity.dto';
 import {
@@ -123,6 +124,7 @@ export class StravaService {
     private readonly prisma: PrismaService,
     private readonly usersService: UsersService,
     private readonly activitiesService: ActivitiesService,
+    private readonly fatigueQueue: FatigueQueueService,
     private readonly configService: ConfigService,
     private readonly jwtService: JwtService,
     private readonly tokenCipher: StravaTokenCipher,
@@ -252,7 +254,13 @@ export class StravaService {
       throw new ForbiddenException('Profil athlète introuvable');
     }
 
-    return this.persistStravaActivity(athlete.id, stravaActivityId, dto);
+    const imported = await this.persistStravaActivity(
+      athlete.id,
+      stravaActivityId,
+      dto,
+    );
+    await this.fatigueQueue.enqueue(athlete.id, [imported.activityId]);
+    return imported;
   }
 
   // Synchronisation automatique : importe toute nouvelle activité Strava
@@ -290,7 +298,7 @@ export class StravaService {
       (a) => !importedIds.has(String(a.id)),
     );
 
-    let importedCount = 0;
+    const importedActivityIds: string[] = [];
     for (const activity of newActivities) {
       try {
         const workoutId =
@@ -298,18 +306,23 @@ export class StravaService {
             athlete.id,
             new Date(activity.start_date),
           );
-        await this.persistStravaActivity(athlete.id, String(activity.id), {
-          workoutId,
-        });
-        importedCount++;
+        const { activityId } = await this.persistStravaActivity(
+          athlete.id,
+          String(activity.id),
+          { workoutId },
+        );
+        importedActivityIds.push(activityId);
       } catch (err) {
         // Quota épuisé : les imports restants échoueraient tous. Le sync
         // s'arrête en erreur plutôt que d'annoncer un succès incomplet ; le
         // prochain reprendra les activités manquantes.
         if (err instanceof StravaRateLimitedException) {
           this.logger.warn(
-            `Sync Strava interrompu par la limite de débit : ${importedCount}/${newActivities.length} nouvelle(s) activité(s) importée(s) (athlète=${athlete.id})`,
+            `Sync Strava interrompu par la limite de débit : ${importedActivityIds.length}/${newActivities.length} nouvelle(s) activité(s) importée(s) (athlète=${athlete.id})`,
           );
+          // Celles déjà importées ne repasseront pas par ici : on les fait
+          // analyser avant de s'arrêter.
+          await this.fatigueQueue.enqueue(athlete.id, importedActivityIds);
           throw err;
         }
         this.logger.warn(
@@ -318,6 +331,12 @@ export class StravaService {
       }
     }
 
+    // Une fois tout importé, et non au fil de la boucle : Strava renvoie les
+    // activités de la plus récente à la plus ancienne, la première serait donc
+    // évaluée sans les séances qui la précèdent.
+    await this.fatigueQueue.enqueue(athlete.id, importedActivityIds);
+
+    const importedCount = importedActivityIds.length;
     this.logger.log(
       `Sync Strava terminé : ${importedCount} nouvelle(s) activité(s) importée(s) (athlète=${athlete.id})`,
     );

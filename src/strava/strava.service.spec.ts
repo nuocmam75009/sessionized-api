@@ -5,6 +5,7 @@ import { JwtService } from '@nestjs/jwt';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { UsersService } from '../users/users.service';
 import type { ActivitiesService } from '../activities/activities.service';
+import type { FatigueQueueService } from '../fatigue/fatigue-queue.service';
 import { StravaTokenCipher } from './strava-token-cipher';
 import { STRAVA_RECONNECT_REQUIRED } from './strava-reconnect-required.exception';
 import { STRAVA_RATE_LIMITED } from './strava-rate-limit';
@@ -50,15 +51,23 @@ function makeHarness(storedToken: {
     STRAVA_CLIENT_SECRET: 'secret',
   });
 
+  const fatigueQueue = { enqueue: jest.fn() };
+
   const service = new StravaService(
     prisma,
     usersService,
     activitiesService as unknown as ActivitiesService,
+    fatigueQueue as unknown as FatigueQueueService,
     config,
     new JwtService(),
     currentCipher,
   );
-  return { service, activityCreate: activity.create, activitiesService };
+  return {
+    service,
+    activityCreate: activity.create,
+    activitiesService,
+    fatigueQueue,
+  };
 }
 
 function makeService(storedToken: Parameters<typeof makeHarness>[0]) {
@@ -235,6 +244,32 @@ describe('StravaService.syncActivities — quota Strava épuisé (429)', () => {
     // demandée à Strava.
     const calledUrls = fetchSpy.mock.calls.map(([url]) => String(url));
     expect(calledUrls.some((url) => url.includes('/activities/2'))).toBe(false);
+  });
+
+  it('429 en cours de sync : les activités déjà importées sont quand même analysées', async () => {
+    fetchSpy.mockImplementation((input: string) => {
+      if (input.includes('/athlete/activities')) {
+        return Promise.resolve(
+          jsonResponse([summaryActivity(1), summaryActivity(2)]),
+        );
+      }
+      if (input.includes('/activities/2')) {
+        return Promise.resolve(rateLimitedResponse());
+      }
+      if (input.endsWith('/laps')) return Promise.resolve(jsonResponse([]));
+      if (input.includes('/activities/1')) {
+        return Promise.resolve(
+          jsonResponse(input.includes('/streams') ? {} : summaryActivity(1)),
+        );
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+    const { service, fatigueQueue } = makeHarness(validToken());
+
+    expectRateLimited(await syncError(service));
+
+    expect(fatigueQueue.enqueue).toHaveBeenCalledTimes(1);
+    expect(fatigueQueue.enqueue).toHaveBeenCalledWith('athlete-1', ['act-1']);
   });
 });
 

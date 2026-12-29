@@ -26,6 +26,7 @@ Sessionized met en relation des coachs et des athlètes autour de l'analyse de s
 | Upload fichiers | Multer |
 | Parser FIT | fit-file-parser |
 | Intégration externe | API Strava (OAuth 2.0) |
+| Tâches asynchrones | BullMQ (Redis) + worker Python |
 
 ---
 
@@ -41,12 +42,14 @@ sessionized-api/
 │   ├── workouts/          # Séances prescrites et leurs laps cibles
 │   ├── race-days/         # Jours de course d'un plan
 │   ├── training-load/     # Charge d'entraînement CTL / ATL / TSB
+│   ├── fatigue/           # Dépôt des analyses de fatigue dans Redis
 │   ├── strava/            # OAuth Strava, import et synchronisation des activités
 │   ├── health/            # GET /health (base et Redis)
 │   ├── redis/             # Client Redis partagé
 │   ├── prisma/            # PrismaService, garde-fou des migrations
 │   ├── config/            # Validation des variables d'environnement
 │   └── common/            # Intercepteur de logs, transformations
+├── fatigue-worker/        # Worker Python : détection de fatigue
 ├── prisma/
 │   ├── schema.prisma
 │   └── migrations/
@@ -66,7 +69,8 @@ User (ATHLETE | COACH)
   │     ├── Activity[]     → séances réalisées (source : FIT | STRAVA | COROS)
   │     │     ├── Lap[]         → données lap par lap (allure, FC, cadence, puissance, intensité, départ sur la trace)
   │     │     ├── TrackPoint[]  → échantillons seconde par seconde (FC, allure, position)
-  │     │     └── RoutePoint[]  → trace GPS issue du .gpx
+  │     │     ├── RoutePoint[]  → trace GPS issue du .gpx
+  │     │     └── FatigueAssessment? → état de fatigue après la séance (worker Python)
   │     ├── Plan[]         → plans du coach
   │     │     ├── Workout[]  → séances prescrites et leurs WorkoutLap[]
   │     │     └── RaceDay[]  → jours de course
@@ -84,6 +88,42 @@ User (ATHLETE | COACH)
 - **Paiement** : abonnement de l'athlète à son coach via Stripe Connect (modèle marketplace). Table `Subscription` prête, aucune intégration.
 - **Import Coros** : second fournisseur branché sur le même pipeline que le `.fit` si Coros ouvre son API.
 - **Chat** : retiré le 08/11/2026 (tables supprimées par la migration `20261108090000_drop_chat`). Il exposait le JWT de session au JavaScript du front pour ouvrir le WebSocket ; une réintroduction passerait par un jeton dédié, court et à usage unique.
+
+---
+
+## Détection de fatigue
+
+Asynchrone, après chaque import (upload `.fit` ou Strava) :
+
+```
+import → NestJS ──job──> Redis (file « fatigue ») ──> worker Python ──> Postgres (FatigueAssessment)
+```
+
+NestJS place dans le job la charge des sept derniers jours ; le worker applique les règles et écrit une ligne par activité. Un job en échec est retenté (5 tentatives au total).
+
+| Raison | Condition |
+|---|---|
+| `LOW_FRESHNESS` | CTL − ATL < −25, séance comprise |
+| `LOAD_SPIKE` | ATL > 130 % de la CTL |
+| `HIGH_MONOTONY` | Monotonie de Foster (moyenne / écart-type sur 7 jours) > 2 |
+
+Aucune raison : `OK` ; une : `WARNING` ; deux ou plus : `CRITICAL`. Moins de 42 jours d'historique : `INSUFFICIENT_DATA`. Ces seuils sont des conventions, pas un avis médical.
+
+`GET /activities/:id/fatigue` renvoie le résultat (athlète propriétaire ou son coach), ou `{ analyzed: false }` tant qu'il n'existe pas.
+
+Lancer en local (PowerShell) :
+
+```powershell
+docker compose up -d redis
+cd fatigue-worker
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python -m pytest          # tests des règles
+python -m app.worker      # lit le .env de l'API
+```
+
+Le worker attend une `DATABASE_URL` en `postgresql://` : l'URL `prisma+postgres://` de `prisma dev` n'est pas prise en charge.
 
 ---
 
@@ -141,7 +181,7 @@ Copie `.env.example` en `.env` et remplis les valeurs (le détail de chacune est
 | `DATABASE_URL_UNPOOLED` | Non | Connexion **directe**, utilisée uniquement par `npm run migrate:*` (nécessaire avec Neon, inutile avec `prisma dev` en local) |
 | `JWT_SECRET` | Oui | Secret de signature des tokens JWT — génère-en un avec `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"` |
 | `JWT_EXPIRES_IN` | Non (défaut `7d`) | Durée de validité des tokens |
-| `REDIS_URL` | Oui | Redis qui compte les tentatives de connexion (5 par compte et par 15 min). En local : `redis://localhost:6379` avec `docker compose up -d redis` ; en prod : Redis managé, URL en `rediss://` (TLS). Si Redis tombe, l'API continue de fonctionner sans cette limitation |
+| `REDIS_URL` | Oui | Redis qui compte les tentatives de connexion (5 par compte et par 15 min) et porte la file des analyses de fatigue. En local : `redis://localhost:6379` avec `docker compose up -d redis` ; en prod : Redis managé, URL en `rediss://` (TLS). Si Redis tombe, l'API continue de fonctionner sans cette limitation |
 | `PORT` | Non (défaut `3000`) | Mets `3001` pour matcher les frontends (voir plus bas) |
 | `NODE_ENV` | Prod : `production` | Active les contrôles de config stricts, masque Swagger, fait confiance au proxy de l'hébergeur |
 | `CORS_ORIGINS` | Prod : oui (dev : frontends locaux) | URLs des frontends autorisés, séparées par des virgules |
@@ -267,6 +307,8 @@ L'API tourne comme un process Node persistant (Render, Railway, Fly…). Elle es
 | Migrations (étape distincte, une fois par déploiement, avant de démarrer la nouvelle version) | `npm run migrate:deploy` |
 | Démarrage | `npm run start:prod` |
 | Health check | `GET /health` : 200 si la base répond (`status` `ok`, ou `degraded` si Redis est en panne), 503 sinon |
+
+Le worker de fatigue se déploie comme un second service sans port HTTP (racine `fatigue-worker/`, build `pip install -r requirements.txt`, démarrage `python -m app.worker`), avec les mêmes `DATABASE_URL` et `REDIS_URL` que l'API. Redis doit être en `maxmemory-policy noeviction`, sinon des jobs peuvent disparaître.
 
 - `--include=dev` est nécessaire : avec `NODE_ENV=production`, npm n'installe pas les devDependencies, dont `@nestjs/cli` qui sert au build.
 - Utiliser une base (ou branche) Neon **dédiée** à la prod, avec `DATABASE_URL` (poolée, rôle `sessionized_app`) et `DATABASE_URL_UNPOOLED` (directe, rôle propriétaire, pour les migrations). Voir « Rôles PostgreSQL ».

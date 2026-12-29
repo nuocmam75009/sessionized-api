@@ -116,6 +116,7 @@ export class PersonalDataService {
                 },
                 routePoints: { omit: { activityId: true } },
                 warnings: { omit: { activityId: true } },
+                fatigueAssessment: { omit: { activityId: true } },
               },
               orderBy: { startedAt: 'asc' },
             },

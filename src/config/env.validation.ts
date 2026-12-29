@@ -74,6 +74,11 @@ export function validateEnv(
     }
   }
 
+  const redisUrl = read('REDIS_URL');
+  if (redisUrl && !/^rediss?:\/\//.test(redisUrl)) {
+    errors.push('REDIS_URL doit commencer par redis:// ou rediss://');
+  }
+
   const encryptionKey = read('STRAVA_TOKEN_ENCRYPTION_KEY');
   if (
     encryptionKey &&

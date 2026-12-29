@@ -71,6 +71,19 @@ enum WarningSeverity {
   CRITICAL
 }
 
+enum FatigueStatus {
+  INSUFFICIENT_DATA
+  OK
+  WARNING
+  CRITICAL
+}
+
+enum FatigueReason {
+  LOW_FRESHNESS
+  LOAD_SPIKE
+  HIGH_MONOTONY
+}
+
 enum HeartRateZone {
   Z1
   Z2
@@ -291,6 +304,8 @@ model Activity {
   routePoints RoutePoint[]
   warnings    Warning[]
 
+  fatigueAssessment FatigueAssessment?
+
   createdAt DateTime @default(now())
 
   @@unique([athleteId, fileHash])
@@ -452,6 +467,25 @@ model Warning {
   createdAt DateTime @default(now())
 }
 
+// État de fatigue de l'athlète à l'issue d'une séance. Écrit uniquement par le
+// worker Python (fatigue-worker/), en SQL direct : renommer une colonne ou une
+// valeur d'enum ici impose de modifier app/worker.py. Absent = pas encore analysé.
+model FatigueAssessment {
+  activityId String   @id
+  activity   Activity @relation(fields: [activityId], references: [id], onDelete: Cascade)
+
+  status  FatigueStatus
+  reasons FatigueReason[]
+
+  // Nuls quand l'historique est insuffisant ; monotony l'est aussi quand les
+  // sept charges sont identiques (écart-type nul).
+  freshness Float?
+  loadRatio Float?
+  monotony  Float?
+
+  computedAt DateTime @default(now())
+}
+
 model TrainingLoad {
   id String @id @default(cuid())
 
@@ -466,4 +500,11 @@ model TrainingLoad {
   createdAt DateTime @default(now())
 
   @@unique([athleteId, date])
+}
+
+// Diagramme du schéma, à la demande : `npx prisma generate --generator erd`.
+generator erd {
+  provider = "prisma-erd-generator"
+  output   = "./docs/erd.svg"
+  theme    = "neutral"
 }
