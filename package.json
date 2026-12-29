@@ -110,6 +110,8 @@
   "overrides": {
     "@nestjs/platform-express": {
       "multer": "$multer"
-    }
+    },
+    "effect": "^3.22.1",
+    "mysql2": "^3.26.0"
   }
 }
