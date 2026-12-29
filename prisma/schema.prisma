@@ -481,3 +481,9 @@ model Message {
 
   @@index([conversationId, createdAt])
 }
+
+generator erd {
+  provider = "prisma-erd-generator"
+  output   = "./docs/erd.svg"
+  theme    = "neutral"
+}
