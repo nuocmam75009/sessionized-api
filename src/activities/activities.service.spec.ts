@@ -9,6 +9,7 @@ import {
   LapIntensitySource,
   Role,
 } from '../../generated/prisma/enums';
+import { Prisma } from '../../generated/prisma/client';
 
 type InsertedRow = Record<string, unknown>;
 
@@ -57,7 +58,7 @@ function buildParsedFit(overrides: Record<string, unknown> = {}) {
         avg_step_length: 1420,
       },
       {
-        start_time: STARTED_AT.toISOString(),
+        start_time: new Date(STARTED_AT.getTime() + 78_000).toISOString(),
         intensity: 'recovery',
         total_distance: 32.5,
         total_elapsed_time: 120,
@@ -96,7 +97,12 @@ function buildHarness(
         .fn()
         .mockResolvedValue(buildStravaActivity(activityOverrides)),
       findFirst: jest.fn().mockResolvedValue(null),
+      findMany: jest.fn().mockResolvedValue([]),
       update: jest.fn().mockReturnValue('update-op'),
+      create: jest.fn(),
+    },
+    workout: {
+      findUnique: jest.fn().mockResolvedValue(null),
     },
     lap: {
       deleteMany: jest.fn().mockReturnValue('lap-delete-op'),
@@ -151,6 +157,21 @@ describe('ActivitiesService.attachFitFile', () => {
       intensitySource: LapIntensitySource.DEVICE,
     });
     expect(result.lapsCount).toBe(2);
+  });
+
+  it('situe chaque lap sur la trace, depuis le départ de la session du .fit', async () => {
+    // Strava date l'activité 8 s après la montre : le premier lap doit tout de
+    // même tomber à zéro, comme les points de mesure de Strava.
+    const { service, prisma } = buildHarness({
+      startedAt: new Date(STARTED_AT.getTime() + 8_000),
+    });
+
+    await service.attachFitFile('user-1', 'act-1', FIT_FILE);
+
+    expect(insertedRows(prisma.lap.createMany)).toMatchObject([
+      { startElapsedSec: 0 },
+      { startElapsedSec: 78 },
+    ]);
   });
 
   it("estime l'intensité quand le .fit ne la déclare pas", async () => {

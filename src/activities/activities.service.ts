@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import FitParser from 'fit-file-parser';
 import { XMLParser } from 'fast-xml-parser';
 import { PrismaService } from '../prisma/prisma.service';
+import { isUniqueViolation } from '../prisma/prisma-errors';
 import { UsersService } from '../users/users.service';
 import { FatigueQueueService } from '../fatigue/fatigue-queue.service';
 import {
@@ -21,7 +22,9 @@ import { Prisma } from '../../generated/prisma/client';
 import type { UploadActivityDto } from './dto/upload-activity.dto';
 import type { UpdateActivityDto } from './dto/update-activity.dto';
 import type { HrZonesQueryDto } from './dto/hr-zones-query.dto';
+import type { ListActivitiesQueryDto } from './dto/list-activities-query.dto';
 import { resolveFitLapIntensities } from './lap-intensity';
+import { secondsSince } from './lap-start';
 import {
   buildHeartRateSamplesCte,
   zoneIndexExpression,
@@ -54,7 +57,7 @@ export class ActivitiesService {
     file: Express.Multer.File | undefined,
     dto: UploadActivityDto,
   ) {
-    const { workoutId, athleteNote, difficultyNote } = dto;
+    const { workoutId, athleteNote, difficultyNote, training } = dto;
     if (!file) {
       this.logger.warn(
         `Upload refusé pour l'utilisateur ${athleteUserId} : aucun fichier fourni`,
@@ -82,53 +85,63 @@ export class ActivitiesService {
       throw new ConflictException('Cette activité a déjà été importée');
     }
 
-    if (workoutId) {
-      await this.assertWorkoutIsAssignable(athlete.id, workoutId);
-    }
+    const workout = workoutId
+      ? await this.assertWorkoutIsAssignable(athlete.id, workoutId)
+      : undefined;
 
     const { parsed, session } = await this.parseFitFile(
       file,
       `athlète=${athlete.id}`,
     );
 
-    const activity = await this.prisma.activity.create({
-      data: {
-        athleteId: athlete.id,
-        source: ActivitySource.FIT,
-        fileHash,
-        fitFileHash: fileHash,
-        fitFileData: new Uint8Array(file.buffer),
-        sport: session.sport,
-        subSport: session.sub_sport,
-        startedAt: new Date(session.start_time),
-        totalDistanceM: session.total_distance ?? 0,
-        totalDurationSec: Math.round(session.total_elapsed_time ?? 0),
-        avgHeartRate: roundOrUndefined(session.avg_heart_rate),
-        maxHeartRate: roundOrUndefined(session.max_heart_rate),
-        avgCadence: roundOrUndefined(session.avg_cadence),
-        avgPower: roundOrUndefined(session.avg_power),
-        totalCalories: roundOrUndefined(session.total_calories),
-        elevationGainM: session.total_ascent,
-        elevationLossM: session.total_descent,
-        athleteNote,
-        difficultyNote,
-        workoutId: workoutId ?? undefined,
-        laps: { create: buildFitLapRows(parsed.laps) },
-      },
-      include: { laps: true },
-    });
+    const startedAt = new Date(session.start_time);
+    const trackPoints = buildFitTrackPointRows(parsed.records, startedAt);
 
-    const trackPoints = buildFitTrackPointRows(
-      parsed.records,
-      activity.startedAt,
-    );
-    if (trackPoints.length > 0) {
-      await this.prisma.trackPoint.createMany({
-        data: trackPoints.map((point) => ({
-          ...point,
-          activityId: activity.id,
-        })),
+    // Activité, laps et points en une seule écriture imbriquée, que Prisma
+    // exécute dans une transaction : un échec au milieu ne laisse jamais une
+    // activité sans ses points, que l'athlète ne pourrait plus réimporter
+    // (le hash serait déjà pris).
+    let activity: Prisma.ActivityGetPayload<{ include: { laps: true } }>;
+    try {
+      activity = await this.prisma.activity.create({
+        data: {
+          athleteId: athlete.id,
+          source: ActivitySource.FIT,
+          fileHash,
+          fitFileHash: fileHash,
+          fitFileData: new Uint8Array(file.buffer),
+          sport: session.sport,
+          subSport: session.sub_sport,
+          startedAt,
+          totalDistanceM: session.total_distance ?? 0,
+          totalDurationSec: Math.round(session.total_elapsed_time ?? 0),
+          avgHeartRate: roundOrUndefined(session.avg_heart_rate),
+          maxHeartRate: roundOrUndefined(session.max_heart_rate),
+          avgCadence: roundOrUndefined(session.avg_cadence),
+          avgPower: roundOrUndefined(session.avg_power),
+          totalCalories: roundOrUndefined(session.total_calories),
+          elevationGainM: session.total_ascent,
+          elevationLossM: session.total_descent,
+          athleteNote,
+          difficultyNote,
+          training: training ?? workout?.training ?? false,
+          workoutId: workoutId ?? undefined,
+          laps: { create: buildFitLapRows(parsed.laps, startedAt) },
+          trackPoints: { createMany: { data: trackPoints } },
+        },
+        include: { laps: true },
       });
+    } catch (error) {
+      // Deux envois simultanés du même fichier passent tous deux la
+      // vérification ci-dessus : la contrainte unique (athleteId, fileHash)
+      // départage, et le second reçoit le même 409 qu'un envoi successif.
+      if (isUniqueViolation(error)) {
+        this.logger.warn(
+          `Upload refusé : doublon simultané (hash=${fileHash.slice(0, 12)}…, athlète=${athlete.id})`,
+        );
+        throw new ConflictException('Cette activité a déjà été importée');
+      }
+      throw error;
     }
 
     this.logger.log(
@@ -141,7 +154,10 @@ export class ActivitiesService {
     return { ...toActivityDto(activity), trackPointsCount: trackPoints.length };
   }
 
-  async findAll(userId: string, role: Role, athleteId?: string) {
+  async findAll(userId: string, role: Role, query: ListActivitiesQueryDto) {
+    // `training` absent vaut `undefined`, que Prisma ignore : pas de filtre.
+    const { athleteId, training } = query;
+
     if (role === Role.COACH) {
       const coach = await this.usersService.getCoachProfile(userId);
       if (!coach) {
@@ -152,6 +168,7 @@ export class ActivitiesService {
         where: {
           athlete: { coachId: coach.id },
           ...(athleteId ? { athleteId } : {}),
+          training,
         },
         include: { laps: true },
         orderBy: { startedAt: 'desc' },
@@ -165,7 +182,7 @@ export class ActivitiesService {
     }
 
     const activities = await this.prisma.activity.findMany({
-      where: { athleteId: athlete.id },
+      where: { athleteId: athlete.id, training },
       include: { laps: true },
       orderBy: { startedAt: 'desc' },
     });
@@ -486,7 +503,11 @@ export class ActivitiesService {
       );
     }
 
-    const lapRows = buildFitLapRows(parsed.laps);
+    // Les points de mesure restent ceux de Strava, dont le temps part de zéro
+    // au départ de l'activité. Le repère du .fit est le départ de sa propre
+    // session : le premier lap tombe ainsi à zéro, comme la trace, et l'écart
+    // de quelques secondes toléré ci-dessus ne décale pas tous les laps.
+    const lapRows = buildFitLapRows(parsed.laps, fitStartedAt);
     if (lapRows.length === 0) {
       throw new BadRequestException(
         'Ce fichier .fit ne contient aucun tour : rien à compléter',
@@ -580,7 +601,9 @@ export class ActivitiesService {
     }
     await this.assertActivityAccess(userId, role, activity);
     if (!activity.fitFileData) {
-      throw new NotFoundException('Aucun fichier .fit associé à cette activité');
+      throw new NotFoundException(
+        'Aucun fichier .fit associé à cette activité',
+      );
     }
 
     return { buffer: Buffer.from(activity.fitFileData), filename: `${id}.fit` };
@@ -596,7 +619,9 @@ export class ActivitiesService {
     }
     await this.assertActivityAccess(userId, role, activity);
     if (!activity.gpxFileData) {
-      throw new NotFoundException('Aucun fichier .gpx associé à cette activité');
+      throw new NotFoundException(
+        'Aucun fichier .gpx associé à cette activité',
+      );
     }
 
     return { buffer: Buffer.from(activity.gpxFileData), filename: `${id}.gpx` };
@@ -605,9 +630,18 @@ export class ActivitiesService {
   async update(athleteUserId: string, id: string, dto: UpdateActivityDto) {
     const activity = await this.getOwnedActivity(athleteUserId, id);
 
-    if (dto.workoutId && dto.workoutId !== activity.workoutId) {
-      await this.assertWorkoutIsAssignable(activity.athleteId, dto.workoutId);
-    }
+    const newWorkout =
+      dto.workoutId && dto.workoutId !== activity.workoutId
+        ? await this.assertWorkoutIsAssignable(
+            activity.athleteId,
+            dto.workoutId,
+          )
+        : undefined;
+
+    // Lier un workout `training` marque l'activité, sauf choix explicite dans
+    // la même requête. Lier un workout ordinaire ne retire pas le flag d'une
+    // activité déjà marquée : seul l'athlète le fait, explicitement.
+    const training = dto.training ?? (newWorkout?.training ? true : undefined);
 
     const updated = await this.prisma.activity.update({
       where: { id: activity.id },
@@ -615,10 +649,11 @@ export class ActivitiesService {
         workoutId: dto.workoutId,
         athleteNote: dto.athleteNote,
         difficultyNote: dto.difficultyNote,
+        training,
       },
       include: { laps: true },
     });
-    this.logger.log(`Note athlète mise à jour : activité id=${id}`);
+    this.logger.log(`Activité mise à jour : id=${id}`);
 
     return toActivityDto(updated);
   }
@@ -713,6 +748,9 @@ export class ActivitiesService {
         'Ce workout est déjà lié à une autre activité',
       );
     }
+
+    // Renvoyé pour que l'activité hérite de `training` sans relire le workout.
+    return workout;
   }
 
   // Utilisé par la sync Strava automatique : trouve le workout du jour (s'il
@@ -747,11 +785,15 @@ type ParsedFit = Awaited<
 
 // Laps d'un .fit, prêts à être insérés (sans `activityId`, fourni par l'appelant
 // selon qu'il crée l'activité ou rattache le fichier après coup).
-function buildFitLapRows(laps: ParsedFit['laps']) {
+//
+// `sessionStart` est le départ de la session du .fit, repère des points de
+// mesure qu'il crée (cf. buildFitTrackPointRows).
+function buildFitLapRows(laps: ParsedFit['laps'], sessionStart: Date) {
   const rows = (laps ?? []).map((lap, index) => ({
     index,
     distanceM: lap.total_distance ?? 0,
     durationSec: lap.total_elapsed_time ?? 0,
+    startElapsedSec: secondsSince(sessionStart, lap.start_time),
     avgPaceSecPerKm: lap.avg_speed ? 1000 / lap.avg_speed : undefined,
     avgHeartRate: roundOrUndefined(lap.avg_heart_rate),
     maxHeartRate: roundOrUndefined(lap.max_heart_rate),
@@ -849,7 +891,10 @@ function buildHeartRateZoneDefs(highBounds: number[]): HeartRateZoneDef[] {
 }
 
 function toActivityDto<
-  T extends { fitFileData?: Uint8Array | null; gpxFileData?: Uint8Array | null },
+  T extends {
+    fitFileData?: Uint8Array | null;
+    gpxFileData?: Uint8Array | null;
+  },
 >(
   activity: T,
 ): Omit<T, 'fitFileData' | 'gpxFileData'> & {

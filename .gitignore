@@ -64,3 +64,6 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
 File examples
 /Piste20260828162226.fit
+
+/rncp
+.env.example

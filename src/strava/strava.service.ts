@@ -11,13 +11,24 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { createHash } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { isUniqueViolation } from '../prisma/prisma-errors';
+import type { Prisma } from '../../generated/prisma/client';
 import { UsersService } from '../users/users.service';
 import { ActivitiesService } from '../activities/activities.service';
 import { FatigueQueueService } from '../fatigue/fatigue-queue.service';
 import { ActivityLabel, ActivitySource } from '../../generated/prisma/enums';
 import type { ImportStravaActivityDto } from './dto/import-strava-activity.dto';
-import { StravaTokenCipher } from './strava-token-cipher';
+import {
+  StravaTokenCipher,
+  StravaTokenDecryptionError,
+} from './strava-token-cipher';
+import { StravaReconnectRequiredException } from './strava-reconnect-required.exception';
+import {
+  StravaRateLimitedException,
+  nextRateLimitReset,
+} from './strava-rate-limit';
 import { deriveLapIntensities } from '../activities/lap-intensity';
+import { stravaLapStartSec } from '../activities/lap-start';
 
 const STRAVA_AUTHORIZE_URL = 'https://www.strava.com/oauth/authorize';
 const STRAVA_TOKEN_URL = 'https://www.strava.com/oauth/token';
@@ -65,6 +76,10 @@ interface StravaLap {
   lap_index: number;
   distance: number;
   moving_time: number;
+  // Premier échantillon du lap dans les streams, et son heure de départ :
+  // situent le lap sur la trace (cf. stravaLapStartSec).
+  start_index?: number;
+  start_date?: string;
   average_speed?: number;
   average_heartrate?: number;
   max_heartrate?: number;
@@ -98,6 +113,12 @@ interface StravaStreamSet {
 @Injectable()
 export class StravaService {
   private readonly logger = new Logger(StravaService.name);
+  // Le quota Strava est celui de l'application, partagé par tous les athlètes :
+  // une fois dépassé, chaque appel serait refusé jusqu'à la réinitialisation
+  // de la fenêtre. Les appels sont donc suspendus jusque-là au lieu de laisser
+  // chaque sync se faire refuser à son tour. En mémoire du process, ce qui
+  // suffit tant que l'API tourne en une seule instance (cf. README).
+  private rateLimitedUntil = 0;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -292,6 +313,15 @@ export class StravaService {
         );
         importedActivityIds.push(activityId);
       } catch (err) {
+        // Quota épuisé : les imports restants échoueraient tous. Le sync
+        // s'arrête en erreur plutôt que d'annoncer un succès incomplet ; le
+        // prochain reprendra les activités manquantes.
+        if (err instanceof StravaRateLimitedException) {
+          this.logger.warn(
+            `Sync Strava interrompu par la limite de débit : ${importedCount}/${newActivities.length} nouvelle(s) activité(s) importée(s) (athlète=${athlete.id})`,
+          );
+          throw err;
+        }
         this.logger.warn(
           `Sync Strava : échec import activité ${activity.id} (athlète=${athlete.id}) : ${String(err)}`,
         );
@@ -317,6 +347,7 @@ export class StravaService {
       workoutId?: string;
       athleteNote?: string;
       difficultyNote?: number;
+      training?: boolean;
     },
   ): Promise<{
     activityId: string;
@@ -333,12 +364,12 @@ export class StravaService {
       throw new ConflictException('Cette activité Strava a déjà été importée');
     }
 
-    if (options.workoutId) {
-      await this.activitiesService.assertWorkoutIsAssignable(
-        athleteId,
-        options.workoutId,
-      );
-    }
+    const workout = options.workoutId
+      ? await this.activitiesService.assertWorkoutIsAssignable(
+          athleteId,
+          options.workoutId,
+        )
+      : undefined;
 
     const accessToken = await this.getValidAccessToken(athleteId);
 
@@ -367,6 +398,12 @@ export class StravaService {
     );
 
     const startedAt = new Date(detail.start_date);
+    const labels = mapStravaLabels(detail);
+    // Séance de qualité : le choix explicite de l'athlète, sinon le workout
+    // prescrit, sinon le libellé « Workout » que l'athlète a mis sur Strava.
+    const training =
+      options.training ??
+      (workout?.training === true || labels.includes(ActivityLabel.WORKOUT));
     const lapIntensities = deriveLapIntensities(
       laps.map((lap) => ({
         distanceM: lap.distance,
@@ -375,65 +412,79 @@ export class StravaService {
       })),
     );
 
-    const activity = await this.prisma.activity.create({
-      data: {
-        athleteId,
-        source: ActivitySource.STRAVA,
-        fileHash,
-        stravaActivityId,
-        sport: detail.sport_type,
-        labels: mapStravaLabels(detail),
-        startedAt,
-        totalDistanceM: detail.distance,
-        totalDurationSec: Math.round(detail.elapsed_time),
-        avgHeartRate: roundOrUndefined(detail.average_heartrate),
-        maxHeartRate: roundOrUndefined(detail.max_heartrate),
-        avgCadence: roundOrUndefined(detail.average_cadence),
-        avgPower: roundOrUndefined(detail.average_watts),
-        totalCalories: roundOrUndefined(detail.calories),
-        elevationGainM: detail.total_elevation_gain,
-        athleteNote: options.athleteNote,
-        difficultyNote: options.difficultyNote,
-        workoutId: options.workoutId ?? undefined,
-        laps: {
-          create: laps.map((lap, position) => ({
-            index: lap.lap_index,
-            ...lapIntensities[position],
-            distanceM: lap.distance,
-            durationSec: lap.moving_time,
-            avgPaceSecPerKm: lap.average_speed
-              ? 1000 / lap.average_speed
-              : undefined,
-            avgHeartRate: roundOrUndefined(lap.average_heartrate),
-            maxHeartRate: roundOrUndefined(lap.max_heartrate),
-            avgCadence: roundOrUndefined(lap.average_cadence),
-            avgPower: roundOrUndefined(lap.average_watts),
-          })),
-        },
-      },
-      include: { laps: true },
-    });
-
     const sampleCount = streams.time?.data.length ?? 0;
-    if (sampleCount > 0) {
-      const startedAtMs = startedAt.getTime();
-      await this.prisma.trackPoint.createMany({
-        data: Array.from({ length: sampleCount }, (_, i) => ({
-          activityId: activity.id,
-          timestamp: new Date(
-            startedAtMs + (streams.time?.data[i] ?? 0) * 1000,
-          ),
-          elapsedSec: streams.time?.data[i] ?? 0,
-          distanceM: streams.distance?.data[i],
-          latitude: streams.latlng?.data[i]?.[0],
-          longitude: streams.latlng?.data[i]?.[1],
-          altitudeM: streams.altitude?.data[i],
-          heartRate: roundOrUndefined(streams.heartrate?.data[i]),
-          cadence: roundOrUndefined(streams.cadence?.data[i]),
-          power: roundOrUndefined(streams.watts?.data[i]),
-          speedMPerSec: streams.velocity_smooth?.data[i],
-        })),
+    const startedAtMs = startedAt.getTime();
+    const trackPoints = Array.from({ length: sampleCount }, (_, i) => ({
+      timestamp: new Date(startedAtMs + (streams.time?.data[i] ?? 0) * 1000),
+      elapsedSec: streams.time?.data[i] ?? 0,
+      distanceM: streams.distance?.data[i],
+      latitude: streams.latlng?.data[i]?.[0],
+      longitude: streams.latlng?.data[i]?.[1],
+      altitudeM: streams.altitude?.data[i],
+      heartRate: roundOrUndefined(streams.heartrate?.data[i]),
+      cadence: roundOrUndefined(streams.cadence?.data[i]),
+      power: roundOrUndefined(streams.watts?.data[i]),
+      speedMPerSec: streams.velocity_smooth?.data[i],
+    }));
+
+    // Activité, laps et points en une seule écriture imbriquée, donc dans une
+    // transaction : pas d'activité à moitié importée (cf. ActivitiesService).
+    let activity: Prisma.ActivityGetPayload<{ include: { laps: true } }>;
+    try {
+      activity = await this.prisma.activity.create({
+        data: {
+          athleteId,
+          source: ActivitySource.STRAVA,
+          fileHash,
+          stravaActivityId,
+          sport: detail.sport_type,
+          labels,
+          training,
+          startedAt,
+          totalDistanceM: detail.distance,
+          totalDurationSec: Math.round(detail.elapsed_time),
+          avgHeartRate: roundOrUndefined(detail.average_heartrate),
+          maxHeartRate: roundOrUndefined(detail.max_heartrate),
+          avgCadence: roundOrUndefined(detail.average_cadence),
+          avgPower: roundOrUndefined(detail.average_watts),
+          totalCalories: roundOrUndefined(detail.calories),
+          elevationGainM: detail.total_elevation_gain,
+          athleteNote: options.athleteNote,
+          difficultyNote: options.difficultyNote,
+          workoutId: options.workoutId ?? undefined,
+          laps: {
+            create: laps.map((lap, position) => ({
+              index: lap.lap_index,
+              ...lapIntensities[position],
+              distanceM: lap.distance,
+              durationSec: lap.moving_time,
+              startElapsedSec: stravaLapStartSec(
+                lap,
+                streams.time?.data,
+                startedAt,
+              ),
+              avgPaceSecPerKm: lap.average_speed
+                ? 1000 / lap.average_speed
+                : undefined,
+              avgHeartRate: roundOrUndefined(lap.average_heartrate),
+              maxHeartRate: roundOrUndefined(lap.max_heartrate),
+              avgCadence: roundOrUndefined(lap.average_cadence),
+              avgPower: roundOrUndefined(lap.average_watts),
+            })),
+          },
+          trackPoints: { createMany: { data: trackPoints } },
+        },
+        include: { laps: true },
       });
+    } catch (error) {
+      // Synchronisation et import manuel simultanés de la même activité : la
+      // contrainte unique départage, le perdant reçoit le 409 habituel.
+      if (isUniqueViolation(error)) {
+        throw new ConflictException(
+          'Cette activité Strava a déjà été importée',
+        );
+      }
+      throw error;
     }
 
     this.logger.log(
@@ -475,8 +526,14 @@ export class StravaService {
       });
       this.logger.log(`Zones Strava synchronisées pour l'athlète ${athleteId}`);
     } catch (err) {
+      // Un quota épuisé n'a rien à voir avec le scope du token : ne pas
+      // aiguiller vers une reconnexion qui n'y changerait rien.
+      const hint =
+        err instanceof StravaRateLimitedException
+          ? 'limite de débit Strava atteinte, nouvel essai au prochain sync'
+          : 'reconnexion avec le scope profile:read_all peut être nécessaire';
       this.logger.warn(
-        `Sync des zones Strava échouée pour l'athlète ${athleteId} (reconnexion avec le scope profile:read_all peut être nécessaire) : ${String(err)}`,
+        `Sync des zones Strava échouée pour l'athlète ${athleteId} (${hint}) : ${String(err)}`,
       );
     }
   }
@@ -492,12 +549,12 @@ export class StravaService {
     }
 
     if (token.expiresAt.getTime() > Date.now() + TOKEN_REFRESH_MARGIN_MS) {
-      return this.tokenCipher.decrypt(token.accessToken);
+      return this.decryptStoredToken(token.accessToken, athleteId);
     }
 
     const refreshed = await this.exchangeToken({
       grant_type: 'refresh_token',
-      refresh_token: this.tokenCipher.decrypt(token.refreshToken),
+      refresh_token: this.decryptStoredToken(token.refreshToken, athleteId),
     });
     await this.prisma.stravaToken.update({
       where: { athleteId },
@@ -506,6 +563,18 @@ export class StravaService {
     this.logger.log(`Token Strava rafraîchi pour l'athlète ${athleteId}`);
 
     return refreshed.access_token;
+  }
+
+  // Un token illisible ne se réparera pas seul : l'athlète doit se reconnecter
+  // pour en obtenir un nouveau, chiffré avec la clé actuelle.
+  private decryptStoredToken(stored: string, athleteId: string): string {
+    try {
+      return this.tokenCipher.decrypt(stored);
+    } catch (err) {
+      if (!(err instanceof StravaTokenDecryptionError)) throw err;
+      this.logger.warn(`${err.message} (athlète=${athleteId})`);
+      throw new StravaReconnectRequiredException('token illisible');
+    }
   }
 
   private toStoredToken(token: StravaTokenResponse) {
@@ -531,10 +600,19 @@ export class StravaService {
       }),
     });
 
+    if (response.status === 429) {
+      throw this.rateLimited(response, 'échange de token');
+    }
     if (!response.ok) {
       this.logger.error(
         `Échec de l'échange de token Strava : ${response.status} ${await response.text()}`,
       );
+      // Strava répond 400 à un refresh token invalide (accès révoqué par
+      // l'athlète depuis Strava). Un 401 viserait nos identifiants client :
+      // erreur de configuration, qu'une reconnexion ne réparerait pas.
+      if (params.grant_type === 'refresh_token' && response.status === 400) {
+        throw new StravaReconnectRequiredException('refresh token refusé');
+      }
       throw new BadGatewayException(
         "Échec de la communication avec l'API Strava",
       );
@@ -544,20 +622,50 @@ export class StravaService {
   }
 
   private async stravaGet<T>(path: string, accessToken: string): Promise<T> {
+    if (Date.now() < this.rateLimitedUntil) {
+      throw new StravaRateLimitedException(new Date(this.rateLimitedUntil));
+    }
+
     const response = await fetch(`${STRAVA_API_BASE}${path}`, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
 
+    if (response.status === 429) {
+      throw this.rateLimited(response, path);
+    }
     if (!response.ok) {
       this.logger.error(
         `Échec de l'appel Strava ${path} : ${response.status} ${await response.text()}`,
       );
+      // Access token refusé alors qu'il n'est pas expiré : l'athlète a retiré
+      // l'accès à Sessionized depuis Strava.
+      if (response.status === 401) {
+        throw new StravaReconnectRequiredException('accès refusé par Strava');
+      }
       throw new BadGatewayException(
         "Échec de la communication avec l'API Strava",
       );
     }
 
     return (await response.json()) as T;
+  }
+
+  // Suspend les appels à l'API Strava jusqu'à la réinitialisation du quota.
+  // L'échange de token n'est jamais suspendu : un code OAuth non échangé
+  // obligerait l'athlète à refaire toute la connexion.
+  private rateLimited(
+    response: Response,
+    context: string,
+  ): StravaRateLimitedException {
+    const resetAt = nextRateLimitReset(response.headers, new Date());
+    this.rateLimitedUntil = resetAt.getTime();
+    this.logger.error(
+      `Limite de débit Strava atteinte (${context}) — usage « 15 min,jour » : ` +
+        `global ${response.headers.get('x-ratelimit-usage') ?? '?'}/${response.headers.get('x-ratelimit-limit') ?? '?'}, ` +
+        `lecture ${response.headers.get('x-readratelimit-usage') ?? '?'}/${response.headers.get('x-readratelimit-limit') ?? '?'} ; ` +
+        `appels suspendus jusqu'à ${resetAt.toISOString()}`,
+    );
+    return new StravaRateLimitedException(resetAt);
   }
 }
 
